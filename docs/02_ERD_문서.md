@@ -68,6 +68,8 @@ StudyMate는 모놀리식 아키텍처 내에서 **접두어 기반 논리적 �
 
 #### auth_user_score (UserScore)
 
+> 신뢰 점수 항목/가중치/등급 기준 → **07_요구사항_정의서.md FR-SCORE-001 참조 (Single Source of Truth)**
+
 | 컬럼 | 타입 | NULL | 설명 |
 |------|------|------|------|
 | id | BIGINT PK | NO | ID |
@@ -75,11 +77,11 @@ StudyMate는 모놀리식 아키텍처 내에서 **접두어 기반 논리적 �
 | attendance_rate | DECIMAL(5,2) | NO | 출석률 (0~100) |
 | assignment_rate | DECIMAL(5,2) | NO | 과제 제출률 |
 | late_rate | DECIMAL(5,2) | NO | 지각률 |
-| excellent_count | INT | NO | 우수 과제 횟수 |
-| no_show_count | INT | NO | 무단 결석 횟수 |
-| unpaid_amount | DECIMAL(10,2) | NO | 미정산 금액 |
+| withdrawal_count | INT | NO | 탈퇴 이력 횟수 |
+| penalty_payment_rate | DECIMAL(5,2) | NO | 벌금 납부율 (0~100) |
+| active_days | INT | NO | 활동 기간 (일수) |
 | total_score | DECIMAL(5,2) | NO | 종합 신뢰 점수 (0~100) |
-| grade | ENUM('S','A','B','C','D') | NO | 등급 |
+| grade | ENUM('S','A','B','C','D') | NO | 등급 (S:90~100, A:80~89, B:70~79, C:60~69, D:59이하) |
 | calculated_at | DATETIME | NO | 마지막 산출 시각 |
 | created_at | DATETIME(6) | NO | |
 | updated_at | DATETIME(6) | NO | |
@@ -359,7 +361,7 @@ StudyMate는 모놀리식 아키텍처 내에서 **접두어 기반 논리적 �
 | new_value | JSON | YES | 변경 값 |
 | created_at | DATETIME(6) | NO | |
 
-#### penalty_penalty_log (PenaltyLog) — Event Sourcing
+#### penalty_penalty_log (PenaltyLog) — 불변 감사 로그 (INSERT-only)
 
 | 컬럼 | 타입 | NULL | 설명 |
 |------|------|------|------|
@@ -374,9 +376,10 @@ StudyMate는 모놀리식 아키텍처 내에서 **접두어 기반 논리적 �
 | imposed_by | BIGINT FK | NO | → auth_user.id (부과자) |
 | created_at | DATETIME(6) | NO | **불변 — UPDATE/DELETE 금지** |
 
-> **설계 원칙**: `PenaltyLog`는 Event Sourcing 패턴을 적용한다.
-> 한번 기록된 이벤트는 수정이나 삭제가 불가하며,
-> 취소나 면제 시 새로운 `CANCELED` 또는 `EXEMPTED` 이벤트를 추가한다.
+> **설계 원칙**: `PenaltyLog`는 INSERT-only 불변 감사 로그 패턴을 적용한다.
+> 한번 기록된 로그는 수정이나 삭제가 불가하며,
+> 취소나 면제 시 새로운 `CANCELED` 또는 `EXEMPTED` 로그를 추가한다.
+> 현재 잔액은 SUM 쿼리로 산출한다. (이벤트 리플레이 불필요)
 
 #### penalty_settlement (Settlement)
 
@@ -587,9 +590,9 @@ erDiagram
         DECIMAL attendance_rate
         DECIMAL assignment_rate
         DECIMAL late_rate
-        INT excellent_count
-        INT no_show_count
-        DECIMAL unpaid_amount
+        INT withdrawal_count
+        DECIMAL penalty_payment_rate
+        INT active_days
         DECIMAL total_score
         ENUM grade
     }
@@ -892,6 +895,37 @@ erDiagram
     auth_user ||--o{ admin_report : "reports"
     auth_user ||--o{ admin_report : "reported"
 ```
+
+---
+
+## 5. 인덱스 설계
+
+### 5.1 주요 인덱스 목록
+
+| 테이블 | 인덱스명 | 컬럼 | 유형 | 근거 |
+|--------|---------|------|------|------|
+| auth_user | uk_user_email | email | UNIQUE | 이메일 중복 방지, 로그인 조회 |
+| auth_user | uk_user_oauth | oauth_provider, oauth_id | UNIQUE | OAuth 사용자 식별 |
+| auth_user | idx_user_status | status | INDEX | 활성 사용자 필터링 |
+| study_study | idx_study_category_status | category, status | COMPOSITE | 스터디 검색/필터링 (P0 API) |
+| study_study | idx_study_owner | owner_id | INDEX | 내 스터디 목록 조회 |
+| study_study_member | uk_member_study_user | study_id, user_id | UNIQUE | 중복 가입 방지 |
+| study_study_member | idx_member_user_status | user_id, status | COMPOSITE | 사용자별 참여 스터디 조회 |
+| study_session | idx_session_study_date | study_id, session_date | COMPOSITE | 일정 조회 (날짜 범위) |
+| study_attendance | uk_attendance_session_user | session_id, user_id | UNIQUE | 중복 출석 방지 |
+| study_assignment | idx_assignment_study | study_id | INDEX | 스터디별 과제 조회 |
+| study_submission | idx_submission_assignment_user | assignment_id, user_id | COMPOSITE | 제출 여부 확인 |
+| penalty_penalty_log | idx_penalty_study_user | study_id, user_id, created_at | COMPOSITE | 벌금 이력 조회 |
+| penalty_settlement_detail | idx_settlement_detail_user | user_id, status | COMPOSITE | 사용자별 미정산 조회 |
+| noti_notification | idx_noti_user_read | user_id, is_read, created_at | COMPOSITE | 미읽음 알림 조회 |
+| admin_report | idx_report_status | status, created_at | COMPOSITE | 대기 중 신고 조회 |
+
+### 5.2 인덱스 설계 원칙
+
+- FK 컬럼에는 기본적으로 인덱스가 생성되므로 별도 정의하지 않음 (JPA/Hibernate 자동 생성)
+- UNIQUE 제약은 비즈니스 규칙을 DB 레벨에서 강제하기 위해 적용
+- COMPOSITE 인덱스는 카디널리티가 높은 컬럼을 앞에 배치
+- 성능 목표: API p95 < 300ms, QR 출석 p95 < 100ms (Redis 기반)
 
 ---
 
